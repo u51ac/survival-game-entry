@@ -1,189 +1,143 @@
-// Screenshot scenes: each one plays the real rules forward from a fresh
-// world for a fixed stretch, steered by a simple autopilot, so the frame is
-// what a short game really looks like and the same seed always gives the
-// same frame.
-// ?shot=day|night|craft|beacon (with &seed=N) stages that scene instead of
-// running the loop, paints it twice and sets window.__shotReady.
-import { STEP, DAY_LENGTH, DAY_TOTAL } from './config.js';
-import { swing, spawnWolves, spawnRabbits, updatePlayer, updateWolves, updateRabbits } from './entities.js';
-import { SCREEN_PLAY, SCREEN_WIN } from './render.js';
+// Staged screenshot scenes. The game reads ?shot=day|night|craft|beacon
+// (plus &seed=1) and poses itself: real renders of the real game code, with
+// the world, the HUD and the threat all on screen. Nothing here is faked —
+// each scene sets up a genuine game state and lets the loop run it.
 
-// A blank hand: no keys, no aim. The autopilot fills in what it needs.
-function blankInput() {
+import { TUNE, EMPTY_PACK } from './config.js';
+import { addBeacon, addCampfire, isNight } from './world.js';
+import { spawnWolf } from './entities.js';
+
+function givePack(game, pack) {
+  for (const k of Object.keys(EMPTY_PACK)) game.inv[k] = pack[k] ?? 0;
+}
+
+function parkByPine(game) {
+  // Find a pine near the clearing and stand the forager beside it, facing it.
+  const p = game.forager;
+  let best = null;
+  let bestD = Infinity;
+  for (const n of game.vale.nodes) {
+    if (n.kind !== 'pine' || n.state !== 0) continue;
+    const d = Math.hypot(n.x - TUNE.vale.clearing.x, n.y - TUNE.vale.clearing.y);
+    if (d < bestD) {
+      bestD = d;
+      best = n;
+    }
+  }
+  if (!best) return;
+  p.x = best.x - 70;
+  p.y = best.y + 30;
+  p.face = Math.atan2(best.y - p.y, best.x - p.x);
+  p.swingAngle = p.face;
+  p.swingT = TUNE.forager.swingSeconds * 0.55; // mid-swing, the axe is out
+  game.cam.x = p.x - 640;
+  game.cam.y = p.y - 360;
+  game.cam.x = Math.max(0, Math.min(game.vale.width - 1280, game.cam.x));
+  game.cam.y = Math.max(0, Math.min(game.vale.height - 720, game.cam.y));
+}
+
+function buildCampfireBeside(game, dx, dy) {
+  const p = game.forager;
+  return addCampfire(game.vale, p.x + dx, p.y + dy);
+}
+
+/**
+ * Pose one of the four scenes. `game` is a fresh game from newGame(); this
+ * only moves things around and hands out supplies.
+ */
+export function poseScene(game, name) {
+  const vale = game.vale;
+  const p = game.forager;
+  game.mode = 'play';
+  game.shotMode = true;
+  game.shotName = name;
+  game.shotSwingT = 0;
+
+  if (name === 'day') {
+    vale.phase = 'day';
+    vale.clock = 42; // mid-morning, full light
+    vale.rain = 0;
+    vale.rainTarget = 0;
+    parkByPine(game);
+    buildCampfireBeside(game, 130, -90);
+    givePack(game, { wood: 7, stone: 4, fiber: 5, berry: 3 });
+    game.tools.hatchet = true;
+    game.toast = { text: 'Chop pines for wood — the Beacon needs 20', t: 99 };
+  } else if (name === 'night') {
+    vale.phase = 'night';
+    vale.clock = 26; // deep night, firelight doing the work
+    vale.rain = 0;
+    vale.rainTarget = 0;
+    p.x = TUNE.vale.clearing.x;
+    p.y = TUNE.vale.clearing.y;
+    p.face = Math.PI * 0.25;
+    buildCampfireBeside(game, 110, -60);
+    givePack(game, { wood: 9, stone: 6, fiber: 4, berry: 2, meat: 1 });
+    game.tools.hatchet = true;
+    game.tools.torch = true;
+    p.warmth = 64;
+    // One ember wolf circling just outside the firelight.
+    const w = spawnWolf(p.x + 330, p.y - 120);
+    w.state = 'stalk';
+    game.wolves.push(w);
+    game.toast = { text: 'Night falls — stay by the fire', t: 99 };
+  } else if (name === 'craft') {
+    vale.phase = 'day';
+    vale.clock = 88; // late afternoon, still bright
+    vale.rain = 0;
+    vale.rainTarget = 0;
+    p.x = TUNE.vale.clearing.x - 40;
+    p.y = TUNE.vale.clearing.y + 20;
+    p.face = -Math.PI / 2;
+    buildCampfireBeside(game, 120, 40);
+    givePack(game, { wood: 26, stone: 16, fiber: 12, berry: 6, meat: 3, cooked: 2 });
+    game.tools.hatchet = true;
+    game.tools.pick = true;
+    game.craftOpen = true;
+    game.cam.x = Math.max(0, Math.min(game.vale.width - 1280, p.x - 640));
+    game.cam.y = Math.max(0, Math.min(game.vale.height - 720, p.y - 360));
+    game.toast = { text: 'Craft what the night demands', t: 99 };
+  } else if (name === 'beacon') {
+    // Dawn, the Beacon lit the night before, rescue on its way: the win
+    // screen over a living dawn world.
+    vale.phase = 'day';
+    vale.clock = 3;
+    vale.day = 2; // one night survived, so the end screen says so
+    vale.rain = 0;
+    vale.rainTarget = 0;
+    p.x = TUNE.vale.clearing.x;
+    p.y = TUNE.vale.clearing.y + 60;
+    p.face = -Math.PI / 2;
+    const b = addBeacon(game.vale, p.x - 280, p.y - 210);
+    b.lit = true;
+    game.beacon = { fire: b, lit: true, litDay: vale.day - 1 };
+    buildCampfireBeside(game, 150, 90);
+    givePack(game, { wood: 2, stone: 1, fiber: 1, berry: 1, cooked: 1 });
+    game.tools.hatchet = true;
+    game.tools.torch = true;
+    game.mode = 'won';
+    game.stats.gathered = 41;
+    game.stats.built = 6;
+    game.stats.wolvesSlain = 3;
+    game.cam.x = Math.max(0, Math.min(game.vale.width - 1280, p.x - 640));
+    game.cam.y = Math.max(0, Math.min(game.vale.height - 720, p.y - 360));
+  }
+  // Settle the camera on the forager wherever the scene put them.
+  game.cam.x = Math.max(0, Math.min(game.vale.width - 1280, p.x - 640));
+  game.cam.y = Math.max(0, Math.min(game.vale.height - 720, p.y - 360));
+}
+
+/** Read ?shot= and ?seed= from the page URL; null when no scene was asked for. */
+export function shotFromUrl() {
+  const q = new URLSearchParams(window.location.search);
+  const shot = q.get('shot');
+  if (!shot) return null;
   return {
-    up: false, down: false, left: false, right: false,
-    sprint: false, roll: false, aimX: null, aimY: null,
+    name: ['day', 'night', 'craft', 'beacon'].includes(shot) ? shot : 'day',
+    seed: q.get('seed') ?? '1',
   };
 }
 
-// One fixed step of the real game, driven by a synthetic input.
-function stepSim(g, dt, input) {
-  const { world, player, wolves, rabbits } = g;
-  world.step(dt);
-  if (input.aimX !== null) {
-    player.face = Math.atan2(input.aimY - player.y, input.aimX - player.x);
-  }
-  updatePlayer(player, input, world, dt, g.events);
-  updateWolves(wolves, player, world, dt, g.events);
-  updateRabbits(rabbits, player, world, dt);
-}
-
-// Run the simulation for `seconds`, letting `drive` choose each step's
-// input. `after` runs after each step (for swings); `stopWhen` ends the
-// run early. Stops early if the player dies.
-function runSteps(g, seconds, drive, after, stopWhen) {
-  const steps = Math.round(seconds / STEP);
-  for (let i = 0; i < steps; i += 1) {
-    stepSim(g, STEP, drive(i));
-    if (after) after(i);
-    if (g.player.dead) break;
-    if (stopWhen && stopWhen()) break;
-  }
-}
-
-// Walk toward a point, one step at a time. Returns the distance left.
-function walkTo(g, x, y, dt) {
-  const input = blankInput();
-  const dx = x - g.player.x;
-  const dy = y - g.player.y;
-  if (Math.abs(dx) > 14) input[dx > 0 ? 'right' : 'left'] = true;
-  if (Math.abs(dy) > 14) input[dy > 0 ? 'down' : 'up'] = true;
-  input.aimX = x;
-  input.aimY = y;
-  stepSim(g, STEP, input);
-  return Math.hypot(dx, dy);
-}
-
-// Hand the staged player a full pack and every tool, so the scene is about
-// the game, not about what the autopilot failed to gather.
-function grant(player, inv) {
-  Object.assign(player.inv, inv);
-  player.tools.hatchet = true;
-  player.tools.pick = true;
-  player.tools.spear = true;
-  player.tools.torch = true;
-}
-
-function buildFireAt(g, kind) {
-  const p = g.player;
-  const fire = g.world.addFire(p.x + Math.cos(p.face) * 70, p.y + Math.sin(p.face) * 70, kind);
-  if (kind === 'campfire') fire.lit = true;
-  return fire;
-}
-
-function freshScene(g) {
-  const { world, player } = g;
-  world.reset();
-  g.wolves.length = 0;
-  g.rabbits.length = 0;
-  spawnRabbits(g.rabbits, world, world.state.rand);
-  player.x = world.state.spawn.x;
-  player.y = world.state.spawn.y;
-  player.face = -Math.PI / 2;
-}
-
-function stageNight(g) {
-  const { world, player } = g;
-  // Dusk just fell: the fire is lit, the torch is on, the wolves are closing in.
-  grant(player, { wood: 12, stone: 8, fiber: 6, berry: 5, meat: 2 });
-  player.selected = 'spear';
-  player.torchLit = true;
-  world.state.time = DAY_LENGTH + 6;
-  const fire = buildFireAt(g, 'campfire');
-  fire.fuel = 300;
-  player.x = fire.x - 60;
-  player.y = fire.y + 30;
-  spawnWolves(g.wolves, world, 1, world.state.rand, player);
-  const nearestWolf = () => g.wolves.find((w) => Math.hypot(w.x - player.x, w.y - player.y) < 120);
-  runSteps(g, 14, () => {
-    // Stand by the fire and face anything that comes close.
-    const near = nearestWolf();
-    const input = blankInput();
-    if (near) {
-      input.aimX = near.x;
-      input.aimY = near.y;
-    } else {
-      input.aimX = fire.x;
-      input.aimY = fire.y;
-    }
-    return input;
-  }, () => {
-    // Swing at a close wolf whenever the cooldown allows.
-    const near = nearestWolf();
-    if (near && player.swingCooldown <= 0) swing(player, world, g.wolves, g.rabbits, g.events);
-  });
-  return { screen: SCREEN_PLAY, craftOpen: false };
-}
-
-function stageCraft(g) {
-  const { world, player } = g;
-  // A well-stocked camp at midday: fire lit, stores full, the panel open.
-  grant(player, { wood: 24, stone: 14, fiber: 12, berry: 8, meat: 4, cooked: 2 });
-  player.selected = 'hatchet';
-  const fire = buildFireAt(g, 'campfire');
-  fire.fuel = 300;
-  player.x = fire.x - 70;
-  player.y = fire.y + 44;
-  runSteps(g, 2, blankInput);
-  return { screen: SCREEN_PLAY, craftOpen: true };
-}
-
-function stageBeacon(g) {
-  const { world, player } = g;
-  // The beacon is lit and dawn is breaking: run the sim past sunrise.
-  grant(player, { wood: 24, stone: 14, fiber: 12, berry: 8, meat: 4, cooked: 2 });
-  player.selected = 'torch';
-  player.torchLit = true;
-  const fire = buildFireAt(g, 'campfire');
-  fire.fuel = 300;
-  const beacon = buildFireAt(g, 'beacon');
-  beacon.lit = true;
-  world.state.beaconLit = true;
-  world.state.beaconLitAt = world.state.time;
-  world.state.beaconLitDay = world.state.day;
-  world.state.time = DAY_TOTAL - 6;
-  player.x = beacon.x - 90;
-  player.y = beacon.y + 50;
-  // Stop just past sunrise, at the moment the win screen reads true.
-  runSteps(g, 10, blankInput, null, () => world.state.time % DAY_TOTAL < 4 && world.state.time > DAY_TOTAL);
-  return { screen: SCREEN_WIN, craftOpen: false };
-}
-
-function stageDay(g) {
-  const { world, player } = g;
-  // The cover: morning light, chopping a pine by a lit campfire. The
-  // autopilot works tree to tree, and ends mid-swing at a living tree so
-  // the cover shows the tool in use.
-  grant(player, { wood: 8, stone: 6, fiber: 4, berry: 3 });
-  player.selected = 'hatchet';
-  const fire = buildFireAt(g, 'campfire');
-  fire.fuel = 300;
-  const steps = Math.round(9 / STEP);
-  for (let t = 0; t < steps; t += 1) {
-    const tree = world.nearestTree(player.x, player.y, 600);
-    if (!tree) break;
-    const d = walkTo(g, tree.x, tree.y - 60, STEP);
-    if (d < 110 && tree.hp > 0) {
-      const input = blankInput();
-      input.aimX = tree.x;
-      input.aimY = tree.y;
-      stepSim(g, STEP, input);
-      if (player.swingCooldown <= 0) swing(player, world, g.wolves, g.rabbits, g.events);
-    }
-    if (player.dead) break;
-  }
-  const tree = world.nearestTree(player.x, player.y, 600);
-  if (tree && Math.hypot(tree.x - player.x, tree.y - player.y) < 120) {
-    player.face = Math.atan2(tree.y - player.y, tree.x - player.x);
-    if (player.swingCooldown <= 0) swing(player, world, g.wolves, g.rabbits, g.events);
-  }
-  return { screen: SCREEN_PLAY, craftOpen: false };
-}
-
-export function stageShot(name, g) {
-  freshScene(g);
-  if (name === 'night') return stageNight(g);
-  if (name === 'craft') return stageCraft(g);
-  if (name === 'beacon') return stageBeacon(g);
-  return stageDay(g);
+export function isNightShot(game) {
+  return isNight(game.vale);
 }

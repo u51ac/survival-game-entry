@@ -1,94 +1,125 @@
-// Keyboard and mouse, read fresh every frame. The game listens on the
-// canvas and the window; the page never scrolls or selects while you play.
-//
-// Held state (up/down/left/right/sprint/roll/mouseDown) is live, while
-// presses, clicks and wheel turns are edge-triggered: the loop consumes
-// them once per frame and they are gone.
-export const ACTION_CONFIRM = 'confirm';
-export const ACTION_PAUSE = 'pause';
+// Keyboard and mouse, split into two kinds of truth:
+//   held    — true while the key is down (movement, sprint)
+//   pressed — true once, the frame the key went down (eat, craft, pause)
+// The game consumes `pressed` once per frame, so a tap never fires twice.
 
-// Keys that scroll the page if the browser gets them.
-const SCROLL_KEYS = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space']);
-
-// Physical key -> held-state field. Both WASD and arrows move.
-const KEYMAP = {
-  KeyW: 'up', ArrowUp: 'up',
-  KeyS: 'down', ArrowDown: 'down',
-  KeyA: 'left', ArrowLeft: 'left',
-  KeyD: 'right', ArrowRight: 'right',
-  ShiftLeft: 'sprint', ShiftRight: 'sprint',
+const KEY_ALIASES = {
+  ArrowUp: 'up',
+  ArrowDown: 'down',
+  ArrowLeft: 'left',
+  ArrowRight: 'right',
+  KeyW: 'up',
+  KeyS: 'down',
+  KeyA: 'left',
+  KeyD: 'right',
+  KeyE: 'gather',
+  KeyQ: 'eat',
+  KeyC: 'craft',
+  KeyB: 'bandage',
   Space: 'roll',
+  ShiftLeft: 'sprint',
+  ShiftRight: 'sprint',
+  KeyP: 'pause',
+  KeyM: 'mute',
+  Enter: 'confirm',
+  Escape: 'escape',
+  Digit1: 'slot1',
+  Digit2: 'slot2',
+  Digit3: 'slot3',
+  Digit4: 'slot4',
+  Digit5: 'slot5',
+  Digit6: 'slot6',
+  Digit7: 'slot7',
+  Digit8: 'slot8',
 };
 
-export function createInput(canvas) {
-  const held = new Set(); // physical keys currently down
-  const input = {
-    up: false, down: false, left: false, right: false,
-    sprint: false, roll: false,
-    mouseX: 0, mouseY: 0, mouseDown: false,
-    aimX: null, aimY: null, // world-space aim; the loop fills this in
-    pressed: new Set(), // codes pressed since the last consume
-    clicked: false, // left button pressed since the last consume
-    wheel: 0, // accumulated wheel delta since the last consume
-  };
-
-  function syncSprint() {
-    input.sprint = held.has('ShiftLeft') || held.has('ShiftRight');
+export class Keys {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.held = new Set();
+    this.pressed = new Set();
+    this.mouse = { x: canvas.width / 2, y: canvas.height / 2, clicked: false, down: false };
+    this._onKeyDown = (ev) => {
+      const name = KEY_ALIASES[ev.code];
+      if (!name) return;
+      if (['up', 'down', 'left', 'right', 'roll'].includes(name)) ev.preventDefault();
+      if (!this.held.has(name)) this.pressed.add(name);
+      this.held.add(name);
+    };
+    this._onKeyUp = (ev) => {
+      const name = KEY_ALIASES[ev.code];
+      if (name) this.held.delete(name);
+    };
+    this._onBlur = () => {
+      this.held.clear();
+    };
+    this._onMouseMove = (ev) => {
+      const rect = canvas.getBoundingClientRect();
+      const sx = canvas.width / rect.width;
+      const sy = canvas.height / rect.height;
+      this.mouse.x = (ev.clientX - rect.left) * sx;
+      this.mouse.y = (ev.clientY - rect.top) * sy;
+    };
+    this._onMouseDown = (ev) => {
+      this._onMouseMove(ev);
+      this.mouse.down = true;
+      if (ev.button === 0) this.mouse.clicked = true;
+    };
+    this._onMouseUp = () => {
+      this.mouse.down = false;
+    };
+    window.addEventListener('keydown', this._onKeyDown);
+    window.addEventListener('keyup', this._onKeyUp);
+    window.addEventListener('blur', this._onBlur);
+    canvas.addEventListener('mousemove', this._onMouseMove);
+    canvas.addEventListener('mousedown', this._onMouseDown);
+    window.addEventListener('mouseup', this._onMouseUp);
   }
 
-  function onKeyDown(e) {
-    if (SCROLL_KEYS.has(e.code)) e.preventDefault();
-    if (!e.repeat) input.pressed.add(e.code);
-    held.add(e.code);
-    const field = KEYMAP[e.code];
-    if (field === 'sprint') syncSprint();
-    else if (field) input[field] = true;
+  /** Movement as a unit-ish vector, from whatever keys are held. */
+  moveVector() {
+    let x = 0;
+    let y = 0;
+    if (this.held.has('left')) x -= 1;
+    if (this.held.has('right')) x += 1;
+    if (this.held.has('up')) y -= 1;
+    if (this.held.has('down')) y += 1;
+    if (x !== 0 && y !== 0) {
+      const inv = 1 / Math.hypot(x, y);
+      x *= inv;
+      y *= inv;
+    }
+    return { x, y };
   }
 
-  function onKeyUp(e) {
-    held.delete(e.code);
-    const field = KEYMAP[e.code];
-    if (field === 'sprint') syncSprint();
-    else if (field) input[field] = false;
+  isHeld(name) {
+    return this.held.has(name);
   }
 
-  function trackMouse(e) {
-    const rect = canvas.getBoundingClientRect();
-    input.mouseX = e.clientX - rect.left;
-    input.mouseY = e.clientY - rect.top;
+  /** True once, the frame the key went down. */
+  wasPressed(name) {
+    return this.pressed.has(name);
   }
 
-  window.addEventListener('keydown', onKeyDown);
-  window.addEventListener('keyup', onKeyUp);
-  canvas.addEventListener('mousemove', trackMouse);
-  canvas.addEventListener('mousedown', (e) => {
-    if (e.button !== 0) return;
-    input.mouseDown = true;
-    input.clicked = true;
-    trackMouse(e);
-  });
-  window.addEventListener('mouseup', (e) => {
-    if (e.button === 0) input.mouseDown = false;
-  });
-  canvas.addEventListener('wheel', (e) => { input.wheel += e.deltaY; }, { passive: true });
-  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+  /** True once, the frame the left button went down. Consumed by the caller. */
+  takeClick() {
+    const c = this.mouse.clicked;
+    this.mouse.clicked = false;
+    return c;
+  }
 
-  // Edge-triggered state, drained once per frame by the loop.
-  input.consumePressed = () => {
-    const out = input.pressed;
-    input.pressed = new Set();
-    return out;
-  };
-  input.consumeClick = () => {
-    const was = input.clicked;
-    input.clicked = false;
-    return was;
-  };
-  input.consumeWheel = () => {
-    const delta = input.wheel;
-    input.wheel = 0;
-    return delta;
-  };
+  /** Clear the edge-triggered state at the end of each frame. */
+  endFrame() {
+    this.pressed.clear();
+    this.mouse.clicked = false;
+  }
 
-  return input;
+  detach() {
+    window.removeEventListener('keydown', this._onKeyDown);
+    window.removeEventListener('keyup', this._onKeyUp);
+    window.removeEventListener('blur', this._onBlur);
+    this.canvas.removeEventListener('mousemove', this._onMouseMove);
+    this.canvas.removeEventListener('mousedown', this._onMouseDown);
+    window.removeEventListener('mouseup', this._onMouseUp);
+  }
 }

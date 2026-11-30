@@ -1,261 +1,265 @@
-// The vale itself: seeded generation of trees, rocks, bushes, grass and a
-// pond, the day/night clock, weather, campfires and the beacon, and the
-// ambient life (embers, leaves, fireflies, rain) that makes it feel like
-// a place rather than a board.
-import { WORLD, DAY_LENGTH, DAY_TOTAL, LIGHT_RAMP, PALETTE, FIRE } from './config.js';
+// The vale: its ground, its clock, its weather, and the things that grow in
+// it. World code owns placement and regrowth; the player and the creatures
+// only ever ask it questions ("what is near me?").
 
-// How many hits a tree or a rock takes before it is gone.
-const TREE_HP = 3;
-const ROCK_HP = 3;
-const MAX_PARTICLES = 420;
+import { TUNE } from './config.js';
+import { makeRng } from './random.js';
 
-// Scatter `count` things across the vale: not too close to the pond or the
-// spawn, not too close to each other. Returns what was actually placed.
-function scatter(rand, { count, margin, keepAway, minGap, make }) {
-  const placed = [];
-  let tries = 0;
-  while (placed.length < count && tries < count * 30) {
-    tries += 1;
-    const x = rand.range(margin, WORLD.width - margin);
-    const y = rand.range(margin, WORLD.height - margin);
-    let clear = true;
-    for (const zone of keepAway) {
-      const dx = x - zone.x;
-      const dy = y - zone.y;
-      if (dx * dx + dy * dy < zone.r * zone.r) { clear = false; break; }
-    }
-    if (clear) {
-      for (const other of placed) {
-        const dx = x - other.x;
-        const dy = y - other.y;
-        if (dx * dx + dy * dy < minGap * minGap) { clear = false; break; }
-      }
-    }
-    if (clear) placed.push(make(x, y));
+// What a harvest node looks like while it is alive, spent, or still a sprout.
+export const NODE_STATE = Object.freeze({ READY: 0, SPENT: 1, SAPLING: 2 });
+
+const NODE_DEFS = {
+  pine: { hits: TUNE.harvest.pineHits, radius: 26, solid: true },
+  boulder: { hits: TUNE.harvest.boulderHits, radius: 30, solid: true },
+  tuft: { hits: 1, radius: 18, solid: false },
+  bramble: { hits: 1, radius: 20, solid: false },
+};
+
+export function buildVale(seed) {
+  const rng = makeRng(seed);
+  const vale = {
+    seed,
+    rng,
+    width: TUNE.vale.width,
+    height: TUNE.vale.height,
+    clock: 8, // seconds into the current day or night
+    day: 1,
+    phase: 'day', // 'day' | 'night'
+    fires: [], // {x, y, fuel, kind: 'camp' | 'beacon', lit}
+    rain: 0, // 0 dry .. 1 pouring
+    rainTarget: 0,
+    embers: [], // drifting night motes, purely visual
+    elapsed: 0,
+    duskHowled: false,
+  };
+  vale.nodes = scatterNodes(vale);
+  for (let i = 0; i < 40; i++) {
+    vale.embers.push({
+      x: rng.range(0, vale.width),
+      y: rng.range(0, vale.height),
+      drift: rng.range(6, 22),
+      phase: rng.range(0, Math.PI * 2),
+      size: rng.range(1.5, 3.2),
+    });
   }
-  return placed;
+  return vale;
 }
 
-export function createWorld(rand) {
-  const pond = { x: WORLD.width * 0.72, y: WORLD.height * 0.3, r: 150 };
-  const spawn = { x: WORLD.width * 0.5, y: WORLD.height * 0.55 };
-  const keepAway = [
-    { x: pond.x, y: pond.y, r: pond.r + 60 },
-    { x: spawn.x, y: spawn.y, r: 130 },
-  ];
+function farEnough(list, x, y, gap) {
+  for (const n of list) {
+    const dx = n.x - x;
+    const dy = n.y - y;
+    if (dx * dx + dy * dy < gap * gap) return false;
+  }
+  return true;
+}
 
-  const state = {
-    rand,
-    time: 0, // seconds since the first dawn
-    day: 1,
-    weather: 'clear',
-    weatherTimer: 45,
-    pond,
-    spawn,
-    trees: scatter(rand, { count: 150, margin: 60, keepAway, minGap: 52, make: (x, y) => ({
-      x, y, hp: TREE_HP, maxHp: TREE_HP,
-      kind: rand.chance(0.55) ? 'pine' : 'oak',
-      sway: rand.range(0, Math.PI * 2),
-      size: rand.range(0.85, 1.3),
-    }) }),
-    rocks: scatter(rand, { count: 42, margin: 60, keepAway, minGap: 70, make: (x, y) => ({
-      x, y, hp: ROCK_HP, maxHp: ROCK_HP, size: rand.range(0.8, 1.35),
-    }) }),
-    bushes: scatter(rand, { count: 36, margin: 60, keepAway, minGap: 90, make: (x, y) => ({
-      x, y, berries: rand.int(2, 4), maxBerries: 4, regrow: 0,
-    }) }),
-    grass: scatter(rand, { count: 90, margin: 40, keepAway, minGap: 34, make: (x, y) => ({
-      x, y, fiber: 1, size: rand.range(0.7, 1.2),
-    }) }),
-    logs: scatter(rand, { count: 14, margin: 60, keepAway, minGap: 120, make: (x, y) => ({
-      x, y, wood: rand.int(2, 3),
-    }) }),
-    // A few flower meadows, for colour against all that green.
-    flowers: scatter(rand, { count: 60, margin: 40, keepAway, minGap: 30, make: (x, y) => ({
-      x, y, color: rand.pick(['#e8a0b4', '#f2d06b', '#b48ae0', '#f2f2f2']),
-    }) }),
-    fires: [], // {x, y, kind: 'campfire'|'beacon', fuel, lit}
-    particles: [], // {x, y, vx, vy, life, maxLife, kind, size, color}
-    floats: [], // floating pickup text {x, y, text, life, color}
-    toasts: [], // objective / event messages {text, life}
-    beaconLit: false,
-    beaconLitAt: -1,
-    beaconLitDay: 0, // the day the beacon was lit; rescue comes the next dawn
-    stats: { wood: 0, stone: 0, fiber: 0, berries: 0, meat: 0, gathered: 0, built: 0, kills: 0 },
+function scatterNodes(vale) {
+  const rng = vale.rng;
+  const nodes = [];
+  const c = TUNE.vale.clearing;
+  const kinds = ['pine', 'boulder', 'tuft', 'bramble'];
+  const counts = {
+    pine: TUNE.vale.counts.pine,
+    boulder: TUNE.vale.counts.boulder,
+    tuft: TUNE.vale.counts.tuft,
+    bramble: TUNE.vale.counts.bramble,
   };
+  for (const kind of kinds) {
+    let placed = 0;
+    let tries = 0;
+    while (placed < counts[kind] && tries < counts[kind] * 30) {
+      tries++;
+      const x = rng.range(90, vale.width - 90);
+      const y = rng.range(90, vale.height - 90);
+      const dc = Math.hypot(x - c.x, y - c.y);
+      if (dc < c.r + 40 && kind !== 'tuft') continue; // keep the clearing open
+      if (!farEnough(nodes, x, y, TUNE.vale.minGap)) continue;
+      const def = NODE_DEFS[kind];
+      nodes.push({
+        kind,
+        x,
+        y,
+        hp: def.hits,
+        maxHp: def.hits,
+        radius: def.radius * rng.range(0.85, 1.2),
+        state: NODE_STATE.READY,
+        regrow: 0,
+        sway: rng.range(0, Math.PI * 2),
+        tint: rng.range(-8, 8),
+      });
+      placed++;
+    }
+  }
+  return nodes;
+}
 
-  function reset() {
-    // A fresh vale from the same (continuing) random stream.
-    const fresh = createWorld(rand);
-    Object.assign(state, fresh.state);
-    state.rand = rand;
+/** 0 = high noon, 1 = dead of night. Smooth through dawn and dusk. */
+export function darknessOf(vale) {
+  const { daySeconds, nightSeconds } = TUNE.clock;
+  if (vale.phase === 'day') {
+    const t = vale.clock / daySeconds;
+    if (t < 0.8) return 0;
+    return TUNE.light.duskDarkness * ((t - 0.8) / 0.2);
   }
+  const t = vale.clock / nightSeconds;
+  if (t > 0.92) return TUNE.light.nightDarkness * (1 - (t - 0.92) / 0.08) + TUNE.light.duskDarkness * ((t - 0.92) / 0.08);
+  return TUNE.light.nightDarkness;
+}
 
-  function timeOfDay() {
-    return state.time % DAY_TOTAL;
-  }
-  function isNight() {
-    return timeOfDay() >= DAY_LENGTH;
-  }
-  // 1 is full daylight, 0 is deep night, with smooth dawn/dusk ramps.
-  function lightLevel() {
-    const t = timeOfDay();
-    if (t < DAY_LENGTH - LIGHT_RAMP) return 1;
-    if (t < DAY_LENGTH) return 1 - (t - (DAY_LENGTH - LIGHT_RAMP)) / LIGHT_RAMP;
-    if (t < DAY_TOTAL - LIGHT_RAMP) return 0;
-    return (t - (DAY_TOTAL - LIGHT_RAMP)) / LIGHT_RAMP;
-  }
+export function isNight(vale) {
+  return vale.phase === 'night';
+}
 
-  function burnFires(dt) {
-    for (const fire of state.fires) {
-      if (fire.kind === 'campfire' && fire.lit) {
-        fire.fuel -= dt;
-        if (fire.fuel <= 0) {
-          fire.lit = false;
-          toast('Your campfire has burned out.');
-        }
+/** Seconds of daylight left, or of night left, for the clock face. */
+export function phaseLeft(vale) {
+  const total = vale.phase === 'day' ? TUNE.clock.daySeconds : TUNE.clock.nightSeconds;
+  return Math.max(0, total - vale.clock);
+}
+
+/**
+ * Advance the clock. Returns an object naming what changed this frame:
+ * `{ dusk: true }` when night just fell, `{ dawn: true }` at sunrise.
+ */
+export function advanceClock(vale, dt) {
+  vale.clock += dt;
+  vale.elapsed += dt;
+  const total = vale.phase === 'day' ? TUNE.clock.daySeconds : TUNE.clock.nightSeconds;
+  if (vale.clock < total) return {};
+  vale.clock = 0;
+  if (vale.phase === 'day') {
+    vale.phase = 'night';
+    vale.duskHowled = false;
+    return { dusk: true };
+  }
+  vale.phase = 'day';
+  vale.day += 1;
+  return { dawn: true, day: vale.day };
+}
+
+/** Rain drifts toward its target; a new target is picked every so often. */
+export function driftWeather(vale, dt) {
+  vale.rain += (vale.rainTarget - vale.rain) * Math.min(1, dt * 0.2);
+  if (vale.rng.chance(dt * 0.02)) {
+    vale.rainTarget = vale.rng.pick([0, 0, 0.25, 0.45, 0.7]);
+  }
+  for (const e of vale.embers) {
+    e.x += e.drift * dt * 0.4;
+    e.y += Math.sin(vale.elapsed * 0.7 + e.phase) * 6 * dt;
+    if (e.x > vale.width + 10) e.x = -10;
+  }
+}
+
+/** Spent nodes grow back; saplings grow up. */
+export function regrowVale(vale, dt) {
+  for (const n of vale.nodes) {
+    if (n.state === NODE_STATE.SPENT) {
+      n.regrow -= dt;
+      if (n.regrow <= 0) {
+        n.state = NODE_STATE.SAPLING;
+        n.regrow = TUNE.harvest.saplingSeconds;
+      }
+    } else if (n.state === NODE_STATE.SAPLING) {
+      n.regrow -= dt;
+      if (n.regrow <= 0) {
+        n.state = NODE_STATE.READY;
+        n.hp = n.maxHp;
       }
     }
   }
-
-  function regrowBerries(dt) {
-    for (const bush of state.bushes) {
-      if (bush.berries >= bush.maxBerries) continue;
-      bush.regrow += dt;
-      if (bush.regrow > 25) {
-        bush.regrow = 0;
-        bush.berries += 1;
+  // Campfires burn down; a beacon's fire never dies once lit.
+  for (const f of vale.fires) {
+    if (f.kind === 'camp' && f.lit) {
+      f.fuel -= dt;
+      if (f.fuel <= 0) {
+        f.lit = false;
+        f.fuel = 0;
       }
     }
   }
+}
 
-  function spawnAmbient() {
-    if (rand.chance(0.5)) {
-      for (const fire of state.fires) {
-        if (!fire.lit) continue;
-        state.particles.push({
-          x: fire.x + rand.range(-14, 14), y: fire.y - 6,
-          vx: rand.range(-6, 6), vy: rand.range(-34, -16),
-          life: rand.range(0.6, 1.4), maxLife: 1.4,
-          kind: 'ember', size: rand.range(1.5, 3.5),
-          color: rand.pick([PALETTE.fireCore, PALETTE.fireMid, PALETTE.fireEdge]),
-        });
-      }
-    }
-    if (isNight() && rand.chance(0.35)) {
-      state.particles.push({
-        x: rand.range(0, WORLD.width), y: rand.range(0, WORLD.height),
-        vx: rand.range(-8, 8), vy: rand.range(-6, 6),
-        life: rand.range(1.5, 3), maxLife: 3,
-        kind: 'firefly', size: 2, color: '#d8f79a',
-      });
-    }
-    const raining = state.weather === 'rain' || state.weather === 'drizzle';
-    if (raining && rand.chance(state.weather === 'rain' ? 0.9 : 0.4)) {
-      state.particles.push({
-        x: rand.range(0, WORLD.width), y: rand.range(-20, WORLD.height),
-        vx: -30, vy: 420,
-        life: 1.2, maxLife: 1.2, kind: 'rain', size: 1.5, color: '#9db8c9',
-      });
-    }
-    if (rand.chance(0.12)) {
-      state.particles.push({
-        x: rand.range(0, WORLD.width), y: rand.range(0, WORLD.height),
-        vx: rand.range(-14, -4), vy: rand.range(8, 20),
-        life: rand.range(2, 4), maxLife: 4, kind: 'leaf', size: 2.5,
-        color: rand.pick(['#7fae56', '#c9a227', '#8a6f3c']),
-      });
+/** The nearest lit fire to a point, and how far, or null when none is lit. */
+export function nearestFire(vale, x, y) {
+  let best = null;
+  let bestD = Infinity;
+  for (const f of vale.fires) {
+    if (!f.lit) continue;
+    const d = Math.hypot(f.x - x, f.y - y);
+    if (d < bestD) {
+      bestD = d;
+      best = f;
     }
   }
+  return best ? { fire: best, dist: bestD } : null;
+}
 
-  function ageEphemera(dt) {
-    for (let i = state.particles.length - 1; i >= 0; i -= 1) {
-      const p = state.particles[i];
-      p.life -= dt;
-      p.x += p.vx * dt;
-      p.y += p.vy * dt;
-      if (p.life <= 0) state.particles.splice(i, 1);
-    }
-    if (state.particles.length > MAX_PARTICLES) {
-      state.particles.splice(0, state.particles.length - MAX_PARTICLES);
-    }
-    for (let i = state.floats.length - 1; i >= 0; i -= 1) {
-      const f = state.floats[i];
-      f.life -= dt;
-      f.y -= 26 * dt;
-      if (f.life <= 0) state.floats.splice(i, 1);
-    }
-    for (let i = state.toasts.length - 1; i >= 0; i -= 1) {
-      state.toasts[i].life -= dt;
-      if (state.toasts[i].life <= 0) state.toasts.splice(i, 1);
+/** The nearest gatherable node of the given kinds inside a radius. */
+export function nearestNode(vale, x, y, radius, kinds) {
+  let best = null;
+  let bestD = Infinity;
+  for (const n of vale.nodes) {
+    if (n.state !== NODE_STATE.READY) continue;
+    if (kinds && !kinds.includes(n.kind)) continue;
+    const d = Math.hypot(n.x - x, n.y - y);
+    if (d < radius + n.radius && d < bestD) {
+      bestD = d;
+      best = n;
     }
   }
+  return best ? { node: best, dist: bestD } : null;
+}
 
-  function step(dt) {
-    state.time += dt;
-    state.day = Math.floor(state.time / DAY_TOTAL) + 1;
-    // The weather drifts every 40–70 seconds.
-    state.weatherTimer -= dt;
-    if (state.weatherTimer <= 0) {
-      state.weatherTimer = rand.range(40, 70);
-      const roll = rand.next();
-      state.weather = roll < 0.6 ? 'clear' : roll < 0.85 ? 'drizzle' : 'rain';
-    }
-    burnFires(dt);
-    regrowBerries(dt);
-    spawnAmbient();
-    ageEphemera(dt);
+/** A node gives up its yield and goes spent; returns what came out of it. */
+export function harvestNode(vale, node, tools) {
+  const out = {};
+  if (node.kind === 'pine') {
+    out.wood = tools.hatchet ? TUNE.harvest.pineWoodHatchet : TUNE.harvest.pineWood;
+  } else if (node.kind === 'boulder') {
+    out.stone = tools.pick ? TUNE.harvest.boulderStonePick : TUNE.harvest.boulderStone;
+  } else if (node.kind === 'tuft') {
+    out.fiber = TUNE.harvest.tuftFiber;
+  } else if (node.kind === 'bramble') {
+    out.berry = TUNE.harvest.brambleBerry;
   }
-
-  // Nearest living thing of a list, inside maxDist, or null.
-  function nearest(list, x, y, maxDist, alive) {
-    let best = null;
-    let bestD = maxDist;
-    for (const item of list) {
-      if (alive && !alive(item)) continue;
-      const dx = item.x - x;
-      const dy = item.y - y;
-      const d = Math.hypot(dx, dy);
-      if (d < bestD) { bestD = d; best = item; }
-    }
-    return best;
+  node.hp -= 1;
+  if (node.hp <= 0) {
+    node.state = NODE_STATE.SPENT;
+    node.regrow = TUNE.harvest.regrowSeconds;
   }
-  const nearestTree = (x, y, maxDist) => nearest(state.trees, x, y, maxDist, (t) => t.hp > 0);
-  const nearestRock = (x, y, maxDist) => nearest(state.rocks, x, y, maxDist, (r) => r.hp > 0);
-  const nearestBush = (x, y, maxDist) => nearest(state.bushes, x, y, maxDist, (b) => b.berries > 0);
-  const nearestGrass = (x, y, maxDist) => nearest(state.grass, x, y, maxDist, (g) => g.fiber > 0);
-  const nearestLog = (x, y, maxDist) => nearest(state.logs, x, y, maxDist, (l) => l.wood > 0);
-  const nearestFire = (x, y, maxDist) => nearest(state.fires, x, y, maxDist, null);
+  return out;
+}
 
-  function addFire(x, y, kind) {
-    const fire = {
-      x, y, kind,
-      fuel: kind === 'campfire' ? FIRE.burnTime : 0,
-      lit: kind === 'campfire',
-    };
-    state.fires.push(fire);
-    state.stats.built += 1;
-    return fire;
-  }
+/** Strike a node with the tool: returns the yield when the node breaks. */
+export function strikeNode(vale, node, tools) {
+  const power = node.kind === 'pine' && tools.hatchet ? 2
+    : node.kind === 'boulder' && tools.pick ? 2
+    : TUNE.forager.chopPower;
+  node.hp -= power;
+  if (node.hp > 0) return {};
+  const out = {};
+  if (node.kind === 'pine') out.wood = tools.hatchet ? TUNE.harvest.pineWoodHatchet : TUNE.harvest.pineWood;
+  if (node.kind === 'boulder') out.stone = tools.pick ? TUNE.harvest.boulderStonePick : TUNE.harvest.boulderStone;
+  if (node.kind === 'tuft') out.fiber = TUNE.harvest.tuftFiber;
+  if (node.kind === 'bramble') out.berry = TUNE.harvest.brambleBerry;
+  node.state = NODE_STATE.SPENT;
+  node.regrow = TUNE.harvest.regrowSeconds;
+  return out;
+}
 
-  function toast(text) {
-    // Saying the same thing twice is saying it once: refresh, don't stack.
-    const same = state.toasts.find((t) => t.text === text);
-    if (same) {
-      same.life = 4.5;
-      return;
-    }
-    state.toasts.push({ text, life: 4.5 });
-    if (state.toasts.length > 3) state.toasts.shift();
-  }
+export function addCampfire(vale, x, y) {
+  const fire = { x, y, kind: 'camp', lit: true, fuel: 240, phase: vale.rng.range(0, 6) };
+  vale.fires.push(fire);
+  return fire;
+}
 
-  function floatText(x, y, text, color) {
-    state.floats.push({ x, y, text, life: 1.1, color: color || '#f2e3c2' });
-  }
+export function addBeacon(vale, x, y) {
+  const fire = { x, y, kind: 'beacon', lit: false, fuel: Infinity, phase: vale.rng.range(0, 6) };
+  vale.fires.push(fire);
+  return fire;
+}
 
-  return {
-    state, reset, step, timeOfDay, isNight, lightLevel,
-    nearestTree, nearestRock, nearestBush, nearestGrass, nearestLog, nearestFire,
-    addFire, toast, floatText,
-  };
+export function removeFire(vale, fire) {
+  const i = vale.fires.indexOf(fire);
+  if (i >= 0) vale.fires.splice(i, 1);
 }
